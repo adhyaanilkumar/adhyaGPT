@@ -1,0 +1,48 @@
+# Compiled binaries and executables
+*.exe
+*.out
+*.app
+
+# Object files
+*.o
+*.obj
+*.lib
+*.a
+
+# Dynamic libraries
+*.dll
+*.so
+*.dylib
+
+# CUDA artifacts
+*.ptx
+*.cubin
+*.fatbin
+*.i
+*.ii
+*.gpu
+*.cudafe*
+*.fatbin.c
+*.module_id
+
+# Build directories
+build/
+bin/
+out/
+Debug/
+Release/
+x64/
+x86/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.vcxproj.filters
+
+# Editor/IDE local settings
+.claude/
+
+# Logs and temp files
+*.log
+*.tmp
