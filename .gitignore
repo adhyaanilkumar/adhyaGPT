@@ -46,3 +46,6 @@ x86/
 # Logs and temp files
 *.log
 *.tmp
+
+# Benchmark output
+matmul_results.csv
