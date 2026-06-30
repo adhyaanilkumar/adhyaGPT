@@ -3,6 +3,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -52,6 +53,29 @@ struct Size {
     int M, N, K;
 };
 
+// A kernel under test: a label for the CSV and the host launcher to invoke.
+struct Kernel {
+    const char* name;
+    void (*launch)(const Tensor&, const Tensor&, Tensor&, int, int, int);
+};
+
+// Sustained warmup: launch the kernel back-to-back for at least `ms` wall-clock
+// milliseconds so the GPU climbs from its idle power state to sustained boost
+// clocks before timing. A fixed iteration count is not enough — short kernels
+// finish while the GPU is still ramping, which understates their throughput.
+static void warmup_sustained(const Kernel& k, const Tensor& A, const Tensor& B,
+                             Tensor& C, int M, int N, int K, double ms) {
+    auto t0 = std::chrono::steady_clock::now();
+    double elapsed = 0.0;
+    do {
+        for (int i = 0; i < 8; ++i) k.launch(A, B, C, M, N, K);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        elapsed = std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+    } while (elapsed < ms);
+}
+
 int main() {
     int dev = 0;
     cudaError_t e = cudaGetDeviceCount(&dev);
@@ -69,10 +93,17 @@ int main() {
         {"lm_head",  1024, 50257, 768},
     };
 
+    // Opening with truncation discards any previous results file.
     std::ofstream csv("kernel_tests/matmul_results.csv");
-    csv << "name,M,N,K,ms,tflops,max_abs_err\n";
+    csv << "kernel,name,M,N,K,ms,tflops,max_abs_err\n";
 
-    const int warmup = 2, iters = 10;
+    const Kernel kernels[] = {
+        {"naive",     matmul_naive},
+        {"coalesced", matmul_coalesced},
+    };
+
+    const double warmup_ms = 500.0;
+    const int iters = 10;
 
     for (const auto& s : sizes) {
         Tensor hA({s.M, s.K}, DType::FP32, Device::CPU);
@@ -83,23 +114,8 @@ int main() {
         Tensor B = hB.to(Device::GPU);
         Tensor C({s.M, s.N}, DType::FP32, Device::GPU);
 
-        for (int w = 0; w < warmup; ++w) matmul_naive(A, B, C, s.M, s.N, s.K);
-        CUDA_CHECK(cudaDeviceSynchronize());
-
-        cudaEvent_t start, stop;
-        CUDA_CHECK(cudaEventCreate(&start));
-        CUDA_CHECK(cudaEventCreate(&stop));
-        CUDA_CHECK(cudaEventRecord(start));
-        for (int it = 0; it < iters; ++it) matmul_naive(A, B, C, s.M, s.N, s.K);
-        CUDA_CHECK(cudaEventRecord(stop));
-        CUDA_CHECK(cudaEventSynchronize(stop));
-        float ms_total = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&ms_total, start, stop));
-        float ms = ms_total / iters;
-        double flops = 2.0 * s.M * s.N * s.K;
-        double tflops = flops / (ms / 1e3) / 1e12;
-
-        // Precision: compare FP32 result against the double-precision reference.
+        // Double-precision reference, computed once and shared by every kernel
+        // for this size as the ground truth for max-abs-error.
         std::size_t out_elems = static_cast<std::size_t>(s.M) * s.N;
         double* dref = nullptr;
         CUDA_CHECK(cudaMalloc(&dref, out_elems * sizeof(double)));
@@ -109,26 +125,45 @@ int main() {
                                              B.data_as<float>(), dref,
                                              s.M, s.N, s.K);
         CUDA_CHECK(cudaDeviceSynchronize());
-
-        Tensor hC = C.to(Device::CPU);
         std::vector<double> ref(out_elems);
         CUDA_CHECK(cudaMemcpy(ref.data(), dref, out_elems * sizeof(double),
                               cudaMemcpyDeviceToHost));
-        const float* cp = hC.data_as<float>();
-        double max_err = 0.0;
-        for (std::size_t i = 0; i < out_elems; ++i) {
-            double err = std::fabs(static_cast<double>(cp[i]) - ref[i]);
-            if (err > max_err) max_err = err;
-        }
         cudaFree(dref);
-        cudaEventDestroy(start);
-        cudaEventDestroy(stop);
 
-        std::printf("%-9s M=%-5d N=%-6d K=%-5d  %9.3f ms  %7.3f TFLOP/s  "
-                    "max_abs_err=%.3e\n",
-                    s.name, s.M, s.N, s.K, ms, tflops, max_err);
-        csv << s.name << "," << s.M << "," << s.N << "," << s.K << "," << ms
-            << "," << tflops << "," << max_err << "\n";
+        for (const auto& k : kernels) {
+            warmup_sustained(k, A, B, C, s.M, s.N, s.K, warmup_ms);
+
+            cudaEvent_t start, stop;
+            CUDA_CHECK(cudaEventCreate(&start));
+            CUDA_CHECK(cudaEventCreate(&stop));
+            CUDA_CHECK(cudaEventRecord(start));
+            for (int it = 0; it < iters; ++it)
+                k.launch(A, B, C, s.M, s.N, s.K);
+            CUDA_CHECK(cudaEventRecord(stop));
+            CUDA_CHECK(cudaEventSynchronize(stop));
+            float ms_total = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms_total, start, stop));
+            float ms = ms_total / iters;
+            double flops = 2.0 * s.M * s.N * s.K;
+            double tflops = flops / (ms / 1e3) / 1e12;
+
+            // Precision: compare FP32 result against the double reference.
+            Tensor hC = C.to(Device::CPU);
+            const float* cp = hC.data_as<float>();
+            double max_err = 0.0;
+            for (std::size_t i = 0; i < out_elems; ++i) {
+                double err = std::fabs(static_cast<double>(cp[i]) - ref[i]);
+                if (err > max_err) max_err = err;
+            }
+            cudaEventDestroy(start);
+            cudaEventDestroy(stop);
+
+            std::printf("%-9s %-9s M=%-5d N=%-6d K=%-5d  %9.3f ms  "
+                        "%7.3f TFLOP/s  max_abs_err=%.3e\n",
+                        k.name, s.name, s.M, s.N, s.K, ms, tflops, max_err);
+            csv << k.name << "," << s.name << "," << s.M << "," << s.N << ","
+                << s.K << "," << ms << "," << tflops << "," << max_err << "\n";
+        }
     }
 
     csv.close();

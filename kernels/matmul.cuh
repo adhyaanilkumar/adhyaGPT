@@ -15,4 +15,14 @@ __global__ void matmul_naive_kernel(const float* A, const float* B, float* C,
 void matmul_naive(const Tensor& A, const Tensor& B, Tensor& C,
                   int M, int N, int K);
 
+// Global-memory-coalesced matmul: same output as the naive kernel, but threads
+// are mapped so consecutive lanes in a warp cover consecutive output columns.
+// This turns the strided (effectively column-major) B reads and C writes of the
+// naive kernel into aligned, coalesced row-major accesses. Same shapes as above.
+__global__ void matmul_coalesced_kernel(const float* A, const float* B,
+                                        float* C, int M, int N, int K);
+
+void matmul_coalesced(const Tensor& A, const Tensor& B, Tensor& C,
+                      int M, int N, int K);
+
 }  // namespace adhya
