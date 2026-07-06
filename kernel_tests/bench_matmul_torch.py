@@ -1,13 +1,14 @@
 """Benchmark PyTorch's FP32 matmul (TF32 disabled) on the GPT-2 matmul shapes,
-then compare against this project's CUDA kernels (naive and coalesced).
+then compare against this project's CUDA kernels.
 
 Run the C++ benchmark first so kernel_tests/matmul_results.csv exists:
     kernel_tests\\build_test_matmul.bat
     kernel_tests\\test_matmul.exe
     python kernel_tests\\bench_matmul_torch.py
 
-Reports, per size: torch TFLOP/s, each kernel's TFLOP/s and % of torch speed,
-the coalesced-over-naive speedup, and each kernel's max-abs-error.
+Reports, per size: torch TFLOP/s, then each kernel's TFLOP/s and % of torch
+speed. The kernel list is taken from the CSV, so new kernels added to
+test_matmul.cu show up here automatically.
 """
 
 import csv
@@ -23,6 +24,7 @@ torch.backends.cudnn.allow_tf32 = False
 
 # (name, M, N, K): A is MxK, B is KxN, C is MxN. Must match test_matmul.cu.
 SIZES = [
+    ("sq4096",   4096, 4096,  4096),
     ("qkv",      1024, 2304,  768),
     ("attn_out", 1024, 768,   768),
     ("mlp_fc",   1024, 3072,  768),
@@ -37,6 +39,22 @@ WARMUP_MS = 500.0
 ITERS = 10
 
 CSV_PATH = os.path.join(os.path.dirname(__file__), "matmul_results.csv")
+
+
+def burn_in(ms=10000.0):
+    """Sustained large matmuls pull the GPU from idle to its sustained boost
+    clocks before anything is timed. The per-size warmups alone are too short
+    to climb the full ramp, which skews the first-measured sizes low and makes
+    results incomparable with the separately-run C++ kernel benchmark (which
+    does the same burn-in)."""
+    a = torch.randn(4096, 4096, device="cuda")
+    b = torch.randn(4096, 4096, device="cuda")
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    while (time.perf_counter() - t0) * 1e3 < ms:
+        for _ in range(4):
+            torch.matmul(a, b)
+        torch.cuda.synchronize()
 
 
 def bench_torch(M, N, K):
@@ -67,18 +85,17 @@ def bench_torch(M, N, K):
 
 
 def load_ours():
-    """Map (kernel, name) -> (ms, tflops, max_abs_err) from the C++ CSV."""
+    """Return (kernel names in CSV order, map (kernel, name) -> tflops)."""
     if not os.path.exists(CSV_PATH):
-        return {}
+        return [], {}
+    kernels = []
     out = {}
     with open(CSV_PATH, newline="") as f:
         for row in csv.DictReader(f):
-            out[(row["kernel"], row["name"])] = (
-                float(row["ms"]),
-                float(row["tflops"]),
-                float(row["max_abs_err"]),
-            )
-    return out
+            if row["kernel"] not in kernels:
+                kernels.append(row["kernel"])
+            out[(row["kernel"], row["name"])] = float(row["tflops"])
+    return kernels, out
 
 
 def main():
@@ -86,36 +103,28 @@ def main():
         raise SystemExit("CUDA not available to PyTorch")
     print(f"Device: {torch.cuda.get_device_name(0)}  (TF32 disabled)\n")
 
-    ours = load_ours()
+    kernels, ours = load_ours()
     if not ours:
-        print(f"WARNING: {CSV_PATH} not found; run test_matmul.exe first.\n")
+        raise SystemExit(f"{CSV_PATH} not found; run test_matmul.exe first.")
 
-    nan = float("nan")
-    header = (
-        f"{'name':<9} {'torch':>9} {'naive':>9} {'coalesced':>10} "
-        f"{'naive%':>8} {'coal%':>8} {'speedup':>8} "
-        f"{'naive_err':>11} {'coal_err':>11}"
-    )
+    print("Burn-in (10 s)...")
+    burn_in()
+
+    header = f"{'name':<9} {'torch':>9}"
+    for k in kernels:
+        header += f" {k:>9} {k + '%':>8}"
     print(header)
     print("-" * len(header))
     for name, M, N, K in SIZES:
         _, t_tflops = bench_torch(M, N, K)
-        naive = ours.get(("naive", name))
-        coal = ours.get(("coalesced", name))
-
-        n_tf = naive[1] if naive else nan
-        c_tf = coal[1] if coal else nan
-        n_err = naive[2] if naive else nan
-        c_err = coal[2] if coal else nan
-        n_pct = 100.0 * n_tf / t_tflops if naive else nan
-        c_pct = 100.0 * c_tf / t_tflops if coal else nan
-        speedup = c_tf / n_tf if (naive and coal and n_tf > 0) else nan
-
-        print(
-            f"{name:<9} {t_tflops:>9.3f} {n_tf:>9.3f} {c_tf:>10.3f} "
-            f"{n_pct:>7.1f}% {c_pct:>7.1f}% {speedup:>7.2f}x "
-            f"{n_err:>11.3e} {c_err:>11.3e}"
-        )
+        line = f"{name:<9} {t_tflops:>9.3f}"
+        for k in kernels:
+            tf = ours.get((k, name))
+            if tf is None:
+                line += f" {'-':>9} {'-':>8}"
+            else:
+                line += f" {tf:>9.3f} {100.0 * tf / t_tflops:>7.1f}%"
+        print(line)
 
 
 if __name__ == "__main__":

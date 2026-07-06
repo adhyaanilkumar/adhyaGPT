@@ -76,6 +76,31 @@ static void warmup_sustained(const Kernel& k, const Tensor& A, const Tensor& B,
     } while (elapsed < ms);
 }
 
+// Burn-in: sustained large matmuls pull the GPU from idle to its sustained
+// boost clocks before anything is timed. The per-size warmups alone are too
+// short to climb the full ramp, which skews the first-measured sizes low and
+// makes results incomparable with the separately-run PyTorch benchmark
+// (which does the same burn-in).
+static void burn_in(double ms) {
+    const int n = 4096;
+    Tensor hA({n, n}, DType::FP32, Device::CPU);
+    Tensor hB({n, n}, DType::FP32, Device::CPU);
+    fill_random(hA);
+    fill_random(hB);
+    Tensor A = hA.to(Device::GPU);
+    Tensor B = hB.to(Device::GPU);
+    Tensor C({n, n}, DType::FP32, Device::GPU);
+    auto t0 = std::chrono::steady_clock::now();
+    double elapsed = 0.0;
+    do {
+        matmul_blocktile_2d(A, B, C, n, n, n);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        elapsed = std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+    } while (elapsed < ms);
+}
+
 int main() {
     int dev = 0;
     cudaError_t e = cudaGetDeviceCount(&dev);
@@ -84,8 +109,16 @@ int main() {
         return 2;
     }
 
-    // GPT-2 matmul shapes, as M x N x K (A is MxK, B is KxN, C is MxN).
+    std::printf("Burn-in (10 s)...\n");
+    burn_in(10000.0);
+
+    // Benchmark shapes, as M x N x K (A is MxK, B is KxN, C is MxN).
+    // The large square size runs first: it is compute-bound, comparable to
+    // published kernel benchmarks (Boehm, cuBLAS), and long-running enough to
+    // hold the GPU at sustained clocks. The GPT-2 shapes are the regression
+    // suite for what the model will actually execute.
     Size sizes[] = {
+        {"sq4096",   4096, 4096,  4096},
         {"qkv",      1024, 2304,  768},
         {"attn_out", 1024, 768,   768},
         {"mlp_fc",   1024, 3072,  768},
@@ -100,6 +133,10 @@ int main() {
     const Kernel kernels[] = {
         {"naive",     matmul_naive},
         {"coalesced", matmul_coalesced},
+        {"shared",    matmul_shared},
+        {"tile1d",    matmul_blocktile_1d},
+        {"tile2d",    matmul_blocktile_2d},
+        {"vec4",      matmul_vectorized},
     };
 
     const double warmup_ms = 500.0;
